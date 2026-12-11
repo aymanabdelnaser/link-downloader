@@ -7,6 +7,7 @@ Flask + yt-dlp في ملف واحد.
 """
 
 import io
+import ipaddress
 import os
 import re
 import shutil
@@ -89,6 +90,28 @@ def lan_ip():
             return "127.0.0.1"
     finally:
         s.close()
+
+
+PHONE_BLOCK = """  <details>
+    <summary>افتح الصفحة من الموبايل (QR)</summary>
+    <p class="url">%%URL%%</p>
+    <div class="qrbox">%%QR%%</div>
+    <p class="note">الموبايل لازم يكون على نفس الواي فاي بتاع اللابتوب.</p>
+  </details>"""
+
+
+def is_private_host(host):
+    """هل الصفحة بتتفتح من شبكة محلية (لابتوب) ولا من النت؟"""
+    host = (host or "").strip().lower()
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return host.endswith(".local") or "." not in host
+    return addr.is_private or addr.is_loopback
 
 
 def check_url(url):
@@ -290,8 +313,11 @@ def run_job(job, url, mode):
 
 @app.get("/")
 def index():
-    base = "http://%s:%d" % (lan_ip(), PORT)
-    return render_page(base)
+    host = (request.host or "").split(":")[0]
+    if is_private_host(host):
+        base = "http://%s:%d" % (lan_ip(), PORT)
+        return render_page(base, show_phone=True)
+    return render_page(request.host_url.rstrip("/"), show_phone=False)
 
 
 @app.post("/api/start")
@@ -488,12 +514,7 @@ PAGE = """<!doctype html>
     <button id="again" class="ghost" type="button">نزّل حاجة تانية</button>
   </section>
 
-  <details>
-    <summary>افتح الصفحة من الموبايل (QR)</summary>
-    <p class="url">%%URL%%</p>
-    <div class="qrbox">%%QR%%</div>
-    <p class="note">الموبايل لازم يكون على نفس الواي فاي بتاع اللابتوب.</p>
-  </details>
+%%PHONE%%
 
   <footer>مش بينفع مع محتوى محمي بـ DRM أو محتاج تسجيل دخول.</footer>
 </main>
@@ -633,9 +654,13 @@ def make_qr_svg(data):
         return ""
 
 
-def render_page(base_url):
-    html = PAGE.replace("%%URL%%", base_url).replace("%%QR%%", make_qr_svg(base_url))
-    return html
+def render_page(base_url, show_phone=True):
+    html = PAGE.replace("%%URL%%", base_url)
+    if show_phone:
+        phone = PHONE_BLOCK.replace("%%URL%%", base_url).replace("%%QR%%", make_qr_svg(base_url))
+    else:
+        phone = ""
+    return html.replace("%%PHONE%%", phone).replace("%%QR%%", "")
 
 
 def print_banner(base_url):
