@@ -16,7 +16,8 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import urlsplit
+import urllib.request
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from flask import Flask, jsonify, request, send_file
 
@@ -136,6 +137,159 @@ def check_url(url):
     return None
 
 
+# ---------------------------------------------------------------- تجهيز اللينك
+
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+# باراميترات بتتزود لوحدها في لينكات المشاركة ومالهاش لازمة للتحميل
+TRACKING_PARAMS = {
+    "fbclid", "gclid", "igsh", "igshid", "si", "mibextid", "is_from_webapp",
+    "sender_device", "web_id", "share_id", "feature", "ref", "refsrc",
+    "__tn__", "_nc_cat", "_rdr", "sfnsn", "app", "rdid", "share_url",
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "utm_id", "_r", "_t",
+}
+
+# لينكات قصيرة بتحتاج نتبع التحويل بتاعها الأول
+SHORTENER_HOSTS = (
+    "vm.tiktok.com", "vt.tiktok.com", "fb.watch", "bit.ly", "t.co",
+    "tinyurl.com", "shorturl.at", "rebrand.ly", "cutt.ly", "is.gd",
+)
+
+YOUTUBE_HOSTS = (
+    "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
+)
+
+
+class LinkProblem(Exception):
+    """لينك مش هينفع نبدأ بيه، والرسالة جاهزة تتعرض للمستخدم."""
+
+
+def strip_tracking(url):
+    """بنشيل باراميترات المشاركة والتتبع من اللينك."""
+    parts = urlsplit(url)
+    if not parts.query:
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    keep = [
+        (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() not in TRACKING_PARAMS
+    ]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(keep), ""))
+
+
+def canonical_video_url(url):
+    """بنحوّل أشكال اللينكات اللي yt-dlp مش بيفهمها للشكل اللي بيفهمه."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    path = parts.path or "/"
+
+    if host in YOUTUBE_HOSTS:
+        m = re.match(r"^/(?:shorts|live|embed|v)/([A-Za-z0-9_-]{6,})", path)
+        if m:
+            return "https://www.youtube.com/watch?v=%s" % m.group(1)
+    if host == "youtu.be":
+        vid = path.strip("/").split("/")[0]
+        if vid:
+            return "https://www.youtube.com/watch?v=%s" % vid
+
+    if host.endswith("instagram.com"):
+        m = re.match(r"^/share/(reels?|p|tv)/([A-Za-z0-9_-]+)", path)
+        if m:
+            kind = "reel" if m.group(1).startswith("reel") else m.group(1)
+            return "https://www.instagram.com/%s/%s/" % (kind, m.group(2))
+        m = re.match(r"^/(reels?|p|tv)/([A-Za-z0-9_-]+)", path)
+        if m:
+            kind = "reel" if m.group(1).startswith("reel") else m.group(1)
+            return "https://www.instagram.com/%s/%s/" % (kind, m.group(2))
+
+    if host.endswith("facebook.com"):
+        # لينك مشاركة فيديو فيه رقم الفيديو نفسه، نقدر نستخدمه على طول
+        m = re.match(r"^/share/v/([0-9]{6,})", path)
+        if m:
+            return "https://www.facebook.com/watch/?v=%s" % m.group(1)
+
+    return url
+
+
+def fetch_final_url(url, timeout=10, read_bytes=0):
+    """بنتبع التحويل لآخر لينك. بيرجع (اللينك النهائي، أول بايتات من الصفحة)."""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": BROWSER_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = resp.read(read_bytes).decode("utf-8", "ignore") if read_bytes else ""
+        return resp.geturl(), body
+
+
+FB_SHARE_PATH = re.compile(r"^/share/[a-z]/[A-Za-z0-9_-]+", re.I)
+
+
+def resolve_facebook_share(url):
+    """لينك مشاركة فيسبوك (share/r/…) بنحاول نوصل منه لرقم الفيديو.
+
+    لو فيسبوك رد بصفحة تسجيل دخول، مفيش رقم بنقدر نوصله، وبنرجع None.
+    """
+    try:
+        final, body = fetch_final_url(url, timeout=12, read_bytes=400000)
+    except Exception:
+        return None
+
+    for text in (final, body):
+        m = re.search(r"facebook\.com/reel/(\d{6,})", text or "")
+        if m:
+            return "https://www.facebook.com/reel/%s" % m.group(1)
+        m = re.search(r'"video_id":"(\d{6,})"', text or "")
+        if m:
+            return "https://www.facebook.com/watch/?v=%s" % m.group(1)
+        m = re.search(r"/videos/(?:[^/\"']+/)?(\d{6,})", text or "")
+        if m:
+            return "https://www.facebook.com/watch/?v=%s" % m.group(1)
+    return None
+
+
+def path_starts_with_short(host, url):
+    """لينكات تيك توك القصيرة بتبقى tiktok.com/t/CODE."""
+    return (urlsplit(url).path or "").startswith("/t/")
+
+
+def prepare_url(url):
+    """بيرجع اللينك النهائي اللي هيتسلم لـ yt-dlp، أو يرمي LinkProblem برسالة مفهومة."""
+    url = strip_tracking(url.strip())
+    host = (urlsplit(url).hostname or "").lower()
+
+    # لينكات قصيرة: نتبع التحويل الأول
+    if host in SHORTENER_HOSTS or (host.endswith("tiktok.com") and path_starts_with_short(host, url)):
+        try:
+            final, _ = fetch_final_url(url)
+        except Exception:
+            final = None
+        if final and final != url:
+            url = strip_tracking(final)
+            host = (urlsplit(url).hostname or "").lower()
+
+    url = canonical_video_url(url)
+    host = (urlsplit(url).hostname or "").lower()
+    path = urlsplit(url).path or "/"
+
+    # share/v/ اتحول فوق، فالباقي هنا هو share/r/ و share/p/ اللي محتاجين تسجيل دخول
+    if host.endswith("facebook.com") and FB_SHARE_PATH.match(path):
+        resolved = resolve_facebook_share(url)
+        if not resolved:
+            raise LinkProblem(
+                "لينك المشاركة القصير ده من فيسبوك مش بيتفتح من السيرفر من غير تسجيل دخول، "
+                "ومش بنسجّل دخول بحساب حد. افتح اللينك في المتصفح بتاعك، هتلاقي اللينك "
+                "بقى شكله facebook.com/reel/أرقام — انسخ اللينك الطويل ده وحطه هنا."
+            )
+        url = resolved
+
+    return url
+
+
 def pick_file(folder, prefer_ext=None):
     """أكبر ملف اتولد في فولدر التحميل (بعد ما نشيل ملفات .part المؤقتة)."""
     files = [p for p in Path(folder).iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl"))]
@@ -159,8 +313,10 @@ def arabic_error(raw, extra=()):
         return "المحتوى ده محتاج تسجيل دخول أو حساب، والموقع مش بيسجل دخول. جرّب لينك تاني."
     if "unsupported url" in t:
         return "الموقع ده مش مدعوم. جرّب لينك مباشر للفيديو، أو موقع مشهور زي يوتيوب وفيسبوك وتيك توك."
-    if any(k in t for k in ("video unavailable", "not found", "404", "does not exist", "removed", "deleted")):
+    if any(k in t for k in ("video unavailable", "unavailable", "not found", "404", "does not exist", "removed", "deleted")):
         return "اللينك مش شغال أو المحتوى اتشال من الموقع."
+    if any(k in t for k in ("rate-limit", "rate limit", "429", "too many requests")):
+        return "الموقع رفض الطلبات دلوقتي (عدد كبير من الطلبات). استنى شوية وجرّب تاني."
     if "age" in t and ("confirm" in t or "restrict" in t):
         return "المحتوى ده محتاج تأكيد سن، ومش بينزل من غير تسجيل دخول."
     if any(k in t for k in ("timed out", "timeout", "temporary failure", "connection", "network", "getaddrinfo", "ssl", "resolve")):
@@ -304,9 +460,10 @@ def run_job(job, url, mode):
         with JOBS_LOCK:
             errors = list(job.get("errors") or [])
         message = arabic_error(str(exc), errors)
+        detail = (" / ".join(errors[-2:]) or str(exc)).strip()
         print("[error] %s -> %s | %s" % (job["id"], exc, " / ".join(errors[-3:])))
         with JOBS_LOCK:
-            job.update(state="error", error=message)
+            job.update(state="error", error=message, detail=detail[:400])
 
 
 # ---------------------------------------------------------------- routes
@@ -327,6 +484,15 @@ def api_start():
     mode = (data.get("mode") or "best").strip()
     if mode not in MODES:
         mode = "best"
+
+    problem = check_url(url)
+    if problem:
+        return jsonify(error=problem), 400
+
+    try:
+        url = prepare_url(url)
+    except LinkProblem as exc:
+        return jsonify(error=str(exc)), 400
 
     problem = check_url(url)
     if problem:
@@ -368,6 +534,7 @@ def api_status(job_id):
             "filename": job.get("filename"),
             "size": job.get("size"),
             "error": job.get("error"),
+            "detail": job.get("detail"),
         }
     return jsonify(out)
 
@@ -461,6 +628,7 @@ PAGE = """<!doctype html>
   .err{border-color:rgba(255,93,93,.4);background:rgba(255,93,93,.08)}
   .err b{color:#ffb3b3}
   .err p{margin:6px 0 0;font-size:15px}
+  .det{font-size:12px;color:#8d9cb4;margin-top:8px;word-break:break-word;direction:ltr;text-align:left;line-height:1.5}
   .ok{border-color:rgba(31,182,115,.4);background:rgba(31,182,115,.08)}
   .ok b{color:#7ef0bb}
   .fname{margin:8px 0 14px;font-size:14px;color:var(--muted);word-break:break-all;direction:ltr;text-align:right}
@@ -505,6 +673,7 @@ PAGE = """<!doctype html>
   <section id="err" class="card err hide">
     <b>مش عارف أنزّل ده</b>
     <p id="errmsg"></p>
+    <p class="det hide" id="errdetail"></p>
   </section>
 
   <section id="done" class="card ok hide">
@@ -552,10 +721,12 @@ function reset(){
   $('#ptitle').textContent = 'بيجهّز...';
 }
 
-function fail(msg){
+function fail(msg, detail){
   clearTimeout(timer);
   hide($('#prog'));
   $('#errmsg').textContent = msg || 'حصلت مشكلة، جرّب تاني.';
+  const d = $('#errdetail');
+  if (detail){ d.textContent = detail; show(d); } else { d.textContent = ''; hide(d); }
   show($('#err'));
   $('#go').disabled = false;
 }
@@ -598,10 +769,10 @@ async function poll(){
   try {
     const r = await fetch('/api/status/' + job, {cache:'no-store'});
     const d = await r.json();
-    if (!r.ok) return fail(d.error);
+    if (!r.ok) return fail(d.error, d.detail);
     render(d);
     if (d.state === 'done') return finish(d);
-    if (d.state === 'error') return fail(d.error);
+    if (d.state === 'error') return fail(d.error, d.detail);
     timer = setTimeout(poll, 900);
   } catch (e) {
     fail('النت قطع بين الموبايل واللابتوب. اتأكد إنك على نفس الواي فاي وجرّب تاني.');
@@ -624,7 +795,7 @@ form.addEventListener('submit', async e => {
       body: JSON.stringify({url: url, mode: mode})
     });
     const d = await r.json();
-    if (!r.ok) return fail(d.error);
+    if (!r.ok) return fail(d.error, d.detail);
     job = d.id;
     poll();
   } catch (e) {
