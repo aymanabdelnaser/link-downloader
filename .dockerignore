@@ -1,0 +1,8 @@
+downloads/
+__pycache__/
+*.pyc
+.git/
+.gitignore
+*.zip
+README.md
+DEPLOY.md
